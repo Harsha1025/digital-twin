@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js AI Spatial Tracker</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+        canvas { display: block; }
+
+        /* Glassmorphism UI Effect */
+        .glass-label {
+            color: white;
+            padding: 12px 18px;
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(12px) saturate(150%);
+            -webkit-backdrop-filter: blur(12px) saturate(150%);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 12px;
+            font-size: 14px;
+            font-weight: 500;
+            box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.5);
+            max-width: 220px;
+            line-height: 1.4;
+            pointer-events: none;
+        }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script> 
+</head>
+<body>
+
+    <video id="webcam" autoplay playsinline style="display:none"></video>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+import * as THREE from 'three';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+// import { GoogleGenerativeAI } from "https://esm.run/@google/generative-ai";
+
+let scene, camera, renderer, labelRenderer, videoTexture, mesh;
+let model, detectionBox, labelDiv, sound, audioLoader;
+let targetPos = new THREE.Vector3(0, 0, -4.8);
+let targetScale = new THREE.Vector3(1, 1, 1);
+let isDetected = false;
+
+// --- CONFIG & SNAPSHOT VARIABLES ---
+
+
+// const MODEL_NAME = "gemini-1.5-flash"; // Use 1.5-flash for stable production access
+let lastDetection = null;
+let stabilityTimer = null;
+const STABILITY_THRESHOLD = 30; 
+const STABILITY_DURATION = 2000; 
+const COOLDOWN_DURATION = 10000; // 10 seconds (10,000 milliseconds)
+let isCoolingDown = false;
+
+const video = document.getElementById('webcam');
+
+init();
+
+async function init() {
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 2;
+
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    labelRenderer = new CSS2DRenderer();
+    labelRenderer.setSize(window.innerWidth, window.innerHeight);
+    labelRenderer.domElement.style.position = 'absolute';
+    labelRenderer.domElement.style.top = '0px';
+    labelRenderer.domElement.style.pointerEvents = 'none';
+    document.body.appendChild(labelRenderer.domElement);
+
+    // Audio Setup
+    const listener = new THREE.AudioListener();
+    camera.add(listener);
+    sound = new THREE.PositionalAudio(listener);
+    audioLoader = new THREE.AudioLoader();
+// Replace the old URL with this public one:
+// Replace the Pixabay link with this reliable sample
+audioLoader.load('https://actions.google.com/sounds/v1/alarms/beep_short.ogg', (buffer) => {
+    sound.setBuffer(buffer);
+    sound.setRefDistance(1);
+});
+
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+        video.srcObject = stream;
+        await video.play();
+    } catch (err) { console.error("Webcam Error:", err); }
+
+    videoTexture = new THREE.VideoTexture(video);
+    const geometry = new THREE.PlaneGeometry(16, 9); 
+    mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ map: videoTexture }));
+    mesh.position.z = -5;
+    scene.add(mesh);
+
+    // Detection Box setup
+    detectionBox = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 0.1), 
+        new THREE.MeshBasicMaterial({ color: 0x00ff00, wireframe: true, transparent: true, opacity: 0.5 })
+    );
+    detectionBox.add(sound); // Audio originates from the box
+    scene.add(detectionBox);
+
+    // Glass Label setup
+    labelDiv = document.createElement('div');
+    labelDiv.className = 'glass-label';
+    labelDiv.innerText = 'Searching...';
+    const labelObj = new CSS2DObject(labelDiv);
+    labelObj.position.set(0, 0.6, 0); 
+    detectionBox.add(labelObj);
+
+    setupML();
+    animate();
+}
+
+async function setupML() {
+    model = await cocoSsd.load();
+    predictLoop();
+}
+
+async function predictLoop() {
+    if (video.readyState === video.HAVE_ENOUGH_DATA && model) {
+        const predictions = await model.detect(video, 5, 0.5); 
+        const target = predictions.find(p => p.class === 'person' || p.class === 'cell phone' || p.class === 'cup');
+
+    if (target) {
+            isDetected = true;
+            const [x, y, width, height] = target.bbox;
+            const vW = video.videoWidth; const vH = video.videoHeight;
+            const pW = 16; const pH = 9;
+            const cx = (x + width / 2) / vW - 0.5;
+            const cy = (y + height / 2) / vH - 0.5;
+
+            targetPos.set(cx * pW, -cy * pH, -4.7);
+            targetScale.set((width / vW) * pW, (height / vH) * pH, 1);
+
+            // NEW COOLDOWN LOGIC HERE
+            if (isCoolingDown) {
+                // Just track, don't try to lock on
+                resetStability(); 
+            } else {
+                // Normal stability checking
+                if (lastDetection && isStable(target, lastDetection)) {
+                    if (!stabilityTimer) {
+                        detectionBox.material.color.set(0xffff00); // Yellow: Locking on
+                        stabilityTimer = setTimeout(() => handleSnapshot(target), STABILITY_DURATION);
+                    }
+                } else {
+                    resetStability();
+                }
+            }
+            
+            lastDetection = target;
+        } else {
+            isDetected = false;
+            resetStability();
+        }
+    }
+    setTimeout(() => predictLoop(), 100); 
+}
+
+function isStable(newBox, oldBox) {
+    const dx = Math.abs(newBox.bbox[0] - oldBox.bbox[0]);
+    const dy = Math.abs(newBox.bbox[1] - oldBox.bbox[1]);
+    return dx < STABILITY_THRESHOLD && dy < STABILITY_THRESHOLD;
+}
+
+function resetStability() {
+    clearTimeout(stabilityTimer);
+    stabilityTimer = null;
+    if(detectionBox) detectionBox.material.color.set(0x00ff00);
+}
+
+async function handleSnapshot(prediction) {
+    // Spatial Sound Trigger
+    if (sound && sound.buffer) {
+        if (sound.isPlaying) sound.stop();
+        sound.play();
+    }
+
+    detectionBox.material.color.set(0x00ffff); // Cyan: Active analysis
+    labelDiv.innerText = "Analyzing features...";
+
+    // Capture Frame
+    const [x, y, width, height] = prediction.bbox;
+    const canvas = document.createElement('canvas');
+    canvas.width = width; canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, x, y, width, height, 0, 0, width, height);
+    const base64Image = canvas.toDataURL('image/jpeg').split(',')[1];
+
+    const aiResponse = await askGemini(base64Image);
+    labelDiv.innerText = aiResponse;
+}
+
+
+
+// 1. Force the model name to the most stable production string
+// const MODEL_NAME = "gemini-flash-latest";
+
+async function askGemini(base64Image) {
+    try {
+        // We now call our OWN server instead of Google directly
+        const response = await fetch('http://localhost:3000/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image: base64Image })
+        });
+
+        const data = await response.json();
+        
+        if (data.error) return "AI Error: " + data.error;
+        return data.text;
+        
+    } catch (e) {
+        console.error("Connection Error:", e);
+        return "Backend Offline. Run 'node server.js'";
+    }
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    if (detectionBox) {
+        detectionBox.visible = isDetected;
+        if (isDetected) {
+            detectionBox.position.lerp(targetPos, 0.15);
+            detectionBox.scale.lerp(targetScale, 0.15);
+        }
+    }
+    renderer.render(scene, camera);
+    labelRenderer.render(scene, camera);
+}
+    </script>
+</body>
+</html>
